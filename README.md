@@ -1,189 +1,74 @@
-# picoruby-otfd: Chain DualKey Finger Drum
+# picoruby-otfd
 
-A PicoRuby (R2P2-ESP32) application for **M5 Chain DualKey (ESP32-S3)** that turns the device into an interactive MIDI finger drum instrument.
+A MIDI finger drum for the **M5 Chain DualKey (ESP32-S3)**, written in PicoRuby on [R2P2-ESP32](https://github.com/picoruby/R2P2-ESP32). The app is `src_components/R2P2-ESP32/storage/home/otfd.rb`.
 
-## Overview
+## Buttons
 
-**picoruby-otfd** is a dedicated ESP32-S3 finger drum controller with:
-- **4 drumpad buttons**: 2 built-in buttons (GPIO 17, 0) + 2 external M5 Dual Button Unit buttons (GPIO 48, 47)
-- **MIDI sound synthesis**: Real-time MIDI communication (31250 bps) with external drum machine/synthesizer
-- **RGB LED feedback**: 2 built-in WS2812B RGB LEDs (GPIO 21), one per button, with instant visual feedback
-- **Responsive control**: IRQ-based edge-triggered GPIO interrupts for minimal latency
-- **4 drum voices**: KICK, SNARE, CRASH (external buttons), with independent color mapping
+| Button | GPIO | Drum (MIDI note) | LED color |
+|---|---|---|---|
+| KEY1 (built in) | 17 | Kick (36) | Red |
+| KEY2 (built in) | 0 | Snare (38) | Cyan |
+| Left button of a Dual Button unit on the right Chain Bus | 48 | Crash (49) | Yellow |
+| Right button of the same unit | 47 | Crash (49) | Yellow |
 
-## Hardware
+- A press sends a note-on on MIDI channel 10 with velocity 127. The same button is ignored for the next 150 ms
+- Both built-in LEDs flash in the color of the button, then go back to dim gray
 
-**Device**: M5 Chain DualKey (ESP32-S3)
+| Other pins | GPIO |
+|---|---|
+| MIDI (31250 bps), on the left Chain Bus | TX 6, RX 5. Nothing reads RX |
+| Built-in LEDs (WS2812, 2) | 21, power on 40 |
 
-**Configuration**:
-```
-┌─────────────────────┐
-│  Chain DualKey      │
-├─────────────────────┤
-│ KEY1 (GPIO17)       │ ──→ KICK (MIDI note 36) + Red LED
-│ KEY2 (GPIO0)        │ ──→ SNARE (MIDI note 38) + Cyan LED
-├─────────────────────┤
-│ Chain Bus (left)    │
-│ GPIO6 (TX)          │ ──→ MIDI OUT (31250 bps)
-│ GPIO5 (RX)          │ ──→ MIDI IN
-└─────────────────────┘
-```
+## Build and flash
 
-**External Expansion**:
-```
-M5 Dual Button Unit (via Chain Bus right):
-├── GPIO48 ──→ CRASH (MIDI note 49) + Yellow LED
-└── GPIO47 ──→ CRASH (MIDI note 49) + Yellow LED
-```
+You need:
 
-## File Structure
+- [ESP-IDF](https://github.com/espressif/esp-idf/tree/v5.5.4) v5.5, in `~/esp/esp-idf` or where `IDF_PATH` points
+- The CRuby in `.ruby-version`, with Bundler
+- git and a C compiler
 
-```
-picoruby-otfd/
-├── src_components/R2P2-ESP32/
-│   ├── storage/home/
-│   │   └── otfd.rb                    # Main finger drum application
-│   └── components/picoruby-esp32/
-│       └── picoruby/build_config/
-│           └── riscv-esp.rb           # RISC-V (ESP32-S3) build config
-├── Rakefile                           # Build automation (rake init, build, flash, etc.)
-├── CLAUDE.md                          # Project development guidelines
-├── README.md                          # This file
-└── .gitignore                         # Git exclusions
-```
-
-## Quick Start
-
-**Prerequisites**:
-- ESP-IDF installed at `$HOME/esp/esp-idf/`
-- Homebrew with OpenSSL (macOS)
-- M5 Chain DualKey device
-
-**Setup**:
 ```bash
-# Step 1: Initialize project and build environment
-rake init
-
-# Step 2: Build the application
-rake build APP=otfd
-
-# Step 3: Flash to Chain DualKey
+rake init APP=otfd    # get R2P2-ESP32 and build. Once
 rake flash
-
-# Step 4: Monitor serial output (debug)
-rake monitor
+rake monitor          # Ctrl-] quits
 ```
 
-## Usage
+`APP` names the app that starts when the board starts. Without it the board starts the R2P2 shell. After an edit:
 
-### Button Mapping
-
-| Button | GPIO | Sound | Color |
-|--------|------|-------|-------|
-| KEY1 (internal) | 17 | KICK | Red |
-| KEY2 (internal) | 0 | SNARE | Cyan |
-| EXT_BTN_L | 48 | CRASH | Yellow |
-| EXT_BTN_R | 47 | CRASH | Yellow |
-
-### LED States
-
-- **Idle**: Dim gray (RGB 5,5,5)
-- **On Press**: Full brightness color for pressed button
-- **Update Rate**: Every 10ms
-
-### MIDI Output
-
-```
-Protocol: MIDI over UART
-Baud: 31250 (standard MIDI)
-Port: Chain Bus left (GPIO 6=TX, GPIO 5=RX)
-Unit: ESP32_UART1
-Message: Note On (0x99) + note + velocity (0x7F)
-```
-
-## Development
-
-**Edit otfd.rb**:
 ```bash
-# Modify the application
-vim src_components/R2P2-ESP32/storage/home/otfd.rb
-
-# Build and flash
 rake build APP=otfd && rake flash
 ```
 
-**Common Tasks**:
+`rake -T` lists the tasks. Every task also runs with [picorake](https://github.com/minishibakobo/picorake), which is rake on PicoRuby.
+
+| Variable | Meaning |
+|---|---|
+| `PORT` | The serial port. Without it, the connected board is found |
+| `FLASH_BAUD` | The speed of `rake flash`. 115200 when not set |
+
+`rake init` puts R2P2-ESP32 in `components/`, which is not in git. It copies the gems of `src_components/R2P2-ESP32/mrbgems`, adds `build_config/app_gems.rb` to the build config of R2P2-ESP32, and compiles the app to `.mrb`. The app runs on the mruby/c VM.
+
+## Tests
+
+`rake test` needs no board and no ESP-IDF. It needs [`pico`](https://github.com/minishibakobo/picoruby-selfhost) and the PicoRuby in `pico.yml`. It compiles the app with the `mrbc` of that PicoRuby, then runs it with stand-ins for the parts (`test/parts`) and checks what goes to MIDI and to the LEDs.
+
 ```bash
-rake -T            # List all available rake tasks
-rake check_env     # Verify ESP-IDF environment
-rake monitor       # Show device serial output (Ctrl+C to exit)
-rake cleanbuild    # Full rebuild (slow but thorough)
+rake test
+bundle install && rake lint    # RuboCop on the code that CRuby runs
 ```
 
-## Architecture
+The tests run on the mruby VM of the host. Timing, sound, light and the firmware build itself have to be checked with the board. The firmware build with the versions below and the app on it are not yet verified on a board.
 
-```
-otfd.rb (PicoRuby application)
-  ├── FingerDrum class
-  │   ├── BUTTON_PINS: GPIO → MIDI note mapping
-  │   └── play_note(pin): Send MIDI Note On message
-  ├── DualKeyLED class
-  │   ├── FLASH_COLORS: GPIO → RGB mapping
-  │   ├── flash(pin): Set LED to button color
-  │   └── show_idle(): Display idle state
-  ├── UART communication (MIDI at 31250 bps)
-  ├── GPIO interrupts (EDGE_FALL trigger, 150ms debounce)
-  └── Main loop: IRQ.process + LED idle update
-```
+## Versions
 
-## Performance
+| What | Where |
+|---|---|
+| R2P2-ESP32, and with it the PicoRuby of the firmware | `R2P2_COMMIT` in `Rakefile` |
+| The PicoRuby and the tools of the tests | `pico.yml`, `pico.lock` |
+| esp_flash, RuboCop | `Gemfile.lock` |
 
-- **Latency**: <10ms (IRQ-based, no polling)
-- **Debounce**: 150ms (eliminates button chatter)
-- **Memory**: ~250KB used (ESP32-S3: 400KB available)
-- **LED Update**: 10ms cycle
-
-## Building from Source
-
-**System Dependencies**:
-- macOS: Homebrew + openssl (required by esp-idf)
-- Linux: gcc, make, python3
-
-**Build Process**:
-1. `rake init` clones R2P2-ESP32 runtime into `components/`
-2. Compiles Ruby (.rb) to mruby bytecode (.mrb) using `picorbc`
-3. Triggers ESP-IDF build for ESP32-S3 target
-4. Produces `build/firmware.bin` for flashing
-
-## Troubleshooting
-
-**Serial connection fails**:
-```bash
-# Identify device port
-ls /dev/cu.usbserial*
-
-# Set explicit port
-ESPPORT=/dev/cu.usbserial-XXXXXX rake monitor
-```
-
-**MIDI not working**:
-1. Verify `otfd.rb` has correct MIDI_TX_PIN (6) and MIDI_RX_PIN (5)
-2. Check MIDI device `:ESP32_UART1` assignment
-3. Confirm baud rate is 31250
-4. Test with external MIDI monitor on host computer
-
-**Button not responding**:
-1. Check GPIO number in BUTTON_PINS hash
-2. Verify debounce timing (currently 150ms)
-3. Enable DEBUG mode in otfd.rb to see button press logs
-
-## References
-
-- [M5 Chain DualKey Documentation](https://docs.m5stack.com/ja/chain/Chain_DualKey)
-- [PicoRuby Docs](https://picoruby.org/)
-- [R2P2-ESP32 Repository](https://github.com/picoruby/R2P2-ESP32)
-- [MIDI Specification](https://en.wikipedia.org/wiki/MIDI)
+The PicoRuby in `pico.lock` has to be the one R2P2-ESP32 uses; `rake init` stops when they differ. After changing `R2P2_COMMIT`, run `rake update`, which deletes `components/R2P2-ESP32` and builds again.
 
 ## License
 
-Educational example for PicoRuby development on ESP32-S3.
+MIT (see `LICENSE`). `src_components/R2P2-ESP32/mrbgems/picoruby-ws2812` is by Miyuki Koshiba, also MIT.

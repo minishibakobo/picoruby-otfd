@@ -69,7 +69,7 @@ class DualKeyLED
   end
 end
 
-# MIDI初期化（Chain Bus左側: GPIO6/GPIO5 = UART2）
+# MIDI初期化（Chain Bus左側: GPIO6/GPIO5 = UART1）
 md_uart = UART.new(unit: :ESP32_UART1, baudrate: 31250, txd_pin: FingerDrum::MIDI_TX_PIN, rxd_pin: FingerDrum::MIDI_RX_PIN)
 sleep_ms(10)
 md_uart.clear_rx_buffer
