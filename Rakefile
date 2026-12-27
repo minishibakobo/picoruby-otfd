@@ -1,483 +1,176 @@
-=begin
-ESP32 PicoRuby装置開発汎用ビルドスクリプト
+# appとR2P2-ESP32 (PicoRubyのruntime) から、板のfirmwareを作って焼く。
+# rakeとpicorakeの両方で動く書き方 (https://github.com/minishibakobo/picorake のREADMEの表) にする
 
-このRakefileは、ESP32上でPicoRubyを使用する装置開発のための
-汎用ビルドスクリプトとして設計されている。
+TARGET = "esp32s3"
+APPS = "src_components/R2P2-ESP32/storage/home"
 
-【システム概要】
-ESP32 + PicoRuby（R2P2-ESP32）環境での統合開発を支援。
-Arduino C++とRuby（PicoRuby）のハイブリッド構成によるマイクロコントローラー開発。
+# R2P2-ESP32 0.5.0に、submoduleのPicoRubyを4.1.0にした物
+R2P2_URL = "https://github.com/picoruby/R2P2-ESP32.git"
+R2P2_COMMIT = "bdb575aeeb61292dfe5a0b007968599a63700b90"
+# そのR2P2-ESP32がbuildを確かめているESP-IDF
+IDF_VERSION = "v5.5"
 
-【主要機能】
-- ESP-IDF環境の自動セットアップ（Homebrew OpenfSSL対応）
-- R2P2-ESP32（PicoRuby）との統合ビルド
-- Arduino C++とRubyのハイブリッド開発サポート
-- 自動的なソースコンポーネント管理（src_components/ → components/）
-- 段階的なビルド・フラッシュ・モニタリング
+R2P2 = "#{__dir__}/components/R2P2-ESP32"
+PICORUBY = "#{R2P2}/components/picoruby-esp32/picoruby"
+BUILD_CONFIG = "components/picoruby-esp32/build_config/xtensa-esp-femtoruby.rb"
 
-【利用可能なタスク】
-  rake init        # 初期セットアップ：componentsディレクトリ作成、R2P2-ESP32クローン、ソースディレクトリ作成、ソースコピー、ビルド実行
-  rake update      # 更新：git変更クリーン、最新版プル、ソースコピー、リビルド実行
-  rake cleanbuild  # クリーンビルド：fullclean、setup_esp32、rake実行
-  rake buildall    # 全体ビルド：setup_esp32とrake buildの実行
-  rake build       # ビルド：rake buildのみ実行
-  rake flash       # フラッシュ：ESP32にプログラム書き込み
-  rake monitor     # モニタ：ESP32シリアル出力監視
-  rake check_env   # 環境チェック：ESP-IDF環境とコマンドの確認
+IDF_PATH = ENV["IDF_PATH"] || "#{ENV['HOME']}/esp/esp-idf"
+BUILD_ENV = {
+  "IDF_PATH" => IDF_PATH,
+  # R2P2-ESP32の.ruby-versionでなく、このrepoのCRubyで動かす
+  "RBENV_VERSION" => File.read("#{__dir__}/.ruby-version").strip,
+  # `rake flash`と`rake monitor`が使うesp_flash
+  "BUNDLE_GEMFILE" => "#{__dir__}/Gemfile",
+  # VMが走るtaskのstack (byte)。R2P2-ESP32の既定は8192
+  "PICORB_TASK_STACK_SIZE" => "24576",
+  "FLASH_BAUD" => ENV["FLASH_BAUD"] || "115200"
+}
 
-【開発フロー】
-1. 初回セットアップ：rake init（src_components/R2P2-ESP32/storage/home/自動作成）
-2. 通常の開発：rake build && rake flash && rake monitor
-3. 依存関係更新：rake update
-4. 完全リビルド：rake cleanbuild
+# ESP-IDFの環境で、R2P2-ESP32の中で動かす。monitorがkeyを読むので、shでなくsystem
+def in_idf(*command)
+  abort "ESP-IDFが#{IDF_PATH}に無い。IDF_PATHで場所を渡す" unless File.file?("#{IDF_PATH}/export.sh")
 
-【ディレクトリ構造】
-プロジェクトルート/
-├── src_components/          # ソースコンポーネント（Git管理対象）
-│   └── R2P2-ESP32/
-│       └── storage/home/    # Rubyファイル配置場所
-└── components/              # ビルド用ディレクトリ（Git管理対象外）
-    └── R2P2-ESP32/          # クローンされたPicoRubyランタイム
-        └── storage/home/    # Rubyファイル実行場所
+  puts command.join(" ")
+  $stdout.flush
+  system(BUILD_ENV, "bash", "-c", '. "$IDF_PATH/export.sh" && exec "$@"', "bash", *command, chdir: R2P2) or
+    abort "失敗: #{command.join(' ')}"
+end
 
-【パス管理】
-- ソース→ターゲット：src_components/ → components/
-- Rubyファイル配置：components/R2P2-ESP32/storage/home/
-- ビルド時に自動コピー、サブディレクトリは削除してファイルのみ保持
+def git_output(dir, *args)
+  IO.popen(["git", "-C", dir, *args]) { |io| io.read }
+end
 
-【環境要件】
-- ESP-IDF: $HOME/esp/esp-idf/
-- Homebrew OpenSSL: /opt/homebrew/opt/openssl
-- Git with submodule support
-- Ruby with FileUtils
-=end
+def check_r2p2
+  abort "#{R2P2}が無い。rake initで作る" unless File.directory?("#{R2P2}/.git")
+  return if git_output(R2P2, "rev-parse", "HEAD").strip == R2P2_COMMIT
 
-require 'fileutils'
+  abort "#{R2P2}がRakefileのcommitと違う。rake updateで作り直す"
+end
 
-# Common environment setup for all tasks
-def setup_environment
-  # Set OpenSSL paths for Homebrew
-  homebrew_openssl = "/opt/homebrew/opt/openssl"
-  
-  env_vars = {
-    'PATH' => "#{homebrew_openssl}/bin:#{ENV['PATH']}",
-    'LDFLAGS' => "-L#{homebrew_openssl}/lib #{ENV['LDFLAGS']}",
-    'CPPFLAGS' => "-I#{homebrew_openssl}/include #{ENV['CPPFLAGS']}",
-    'CFLAGS' => "-I#{homebrew_openssl}/include #{ENV['CFLAGS']}",
-    'PKG_CONFIG_PATH' => "#{homebrew_openssl}/lib/pkgconfig:#{ENV['PKG_CONFIG_PATH']}",
-    'GRPC_PYTHON_BUILD_SYSTEM_OPENSSL' => '1',
-    'GRPC_PYTHON_BUILD_SYSTEM_ZLIB' => '1',
-    'ESPBAUD' => '115200'
-  }
-  
-  # Set basic ESP-IDF path
-  esp_idf_path = "#{ENV['HOME']}/esp/esp-idf"
-  if Dir.exist?(esp_idf_path)
-    env_vars['IDF_PATH'] = esp_idf_path
+def fetch_r2p2
+  unless File.directory?("#{R2P2}/.git")
+    sh "git", "init", "--quiet", R2P2
+    sh "git", "-C", R2P2, "remote", "add", "origin", R2P2_URL
+    sh "git", "-C", R2P2, "fetch", "--depth", "1", "origin", R2P2_COMMIT
+    sh "git", "-C", R2P2, "checkout", "--quiet", "--detach", R2P2_COMMIT
+  end
+  check_r2p2
+  sh "git", "-C", R2P2, "submodule", "update", "--init", "--depth", "1"
+  sh "git", "-C", PICORUBY, "submodule", "update", "--init", "--depth", "1"
+  sh "git", "-C", "#{PICORUBY}/mrbgems/picoruby-r2p2/lib/pico-sdk", "submodule", "update", "--init", "--depth", "1", "lib/mbedtls"
+
+  # testはpico.lockのPicoRubyで回る。firmwareと同じ物に限る
+  return if File.read("#{__dir__}/pico.lock").include?(git_output(PICORUBY, "rev-parse", "HEAD").strip)
+
+  abort "R2P2-ESP32のPicoRubyとpico.lockのcommitが違う"
+end
+
+# 中身が同じfileには触らない。CMakeは、mtimeが新しいとPicoRubyを全部作り直す
+def put(path, content)
+  return if File.file?(path) && File.binread(path) == content
+
+  mkdir_p File.dirname(path) unless File.directory?(File.dirname(path))
+  File.open(path, "wb") { |file| file.write(content) }
+end
+
+def files_in(dir)
+  Dir["#{dir}/**/*"].select { |path| File.file?(path) }
+end
+
+# mrbgemとその設定
+def place_gems
+  source = "#{__dir__}/src_components/R2P2-ESP32/mrbgems"
+  dest = "#{R2P2}/mrbgems"
+  names = files_in(source).map { |path| path.delete_prefix("#{source}/") }
+  names.each { |name| put "#{dest}/#{name}", File.binread("#{source}/#{name}") }
+  files_in(dest).each { |path| rm_f path unless names.include?(path.delete_prefix("#{dest}/")) }
+
+  put "#{R2P2}/#{BUILD_CONFIG}", git_output(R2P2, "show", "HEAD:#{BUILD_CONFIG}") + File.read("#{__dir__}/build_config/app_gems.rb")
+end
+
+# 板の/homeに入る物。APPで選んだ物がapp.mrbになり、起動の時に動く
+def place_apps
+  app = ENV["APP"]
+  abort "#{APPS}/#{app}.rbが無い" if app && !File.file?("#{__dir__}/#{APPS}/#{app}.rb")
+
+  home = "#{R2P2}/storage/home"
+  mkdir_p home
+  Dir["#{home}/*.{rb,mrb}"].each { |path| rm_f path }
+  Dir["#{__dir__}/#{APPS}/*.rb"].each do |path|
+    name = File.basename(path, ".rb")
+    cp path, "#{home}/#{name}.rb"
+    sh "#{PICORUBY}/bin/mrbc", "-o", "#{home}/#{name}.mrb", path
+  end
+  if app
+    cp "#{home}/#{app}.mrb", "#{home}/app.mrb"
   else
-    puts "Critical Warning: ESP-IDF not found at #{esp_idf_path}"
-    puts "Please install ESP-IDF or update the path in setup_environment method"
-  end
-  
-  # Apply environment variables
-  env_vars.each { |key, value| ENV[key] = value }
-  
-  puts "Environment setup complete"
-  puts "IDF_PATH: #{ENV['IDF_PATH']}"
-  
-  # Note: Actual ESP-IDF tools will be available after sourcing export.sh in execute_with_esp_env
-end
-
-# Helper method to execute commands in R2P2-ESP32 directory with proper error handling
-def execute_in_r2p2_directory(commands)
-  Dir.chdir('components/R2P2-ESP32') do
-    commands.each do |cmd|
-      puts "Executing: #{cmd}"
-      unless system(cmd)
-        abort "Error: Command failed with exit code #{$?.exitstatus}: #{cmd}"
-      end
-    end
+    puts "APPの指定が無いので、起動の時に動くapp.mrbは作らない"
   end
 end
 
-# Helper method to execute shell command that sources ESP-IDF environment
-def execute_with_esp_env(command)
-  esp_idf_path = ENV['IDF_PATH'] || "#{ENV['HOME']}/esp/esp-idf"
-  
-  # Create a comprehensive environment setup script
-  setup_script = <<~SCRIPT
-    export PATH="/opt/homebrew/opt/openssl/bin:$PATH"
-    export LDFLAGS="-L/opt/homebrew/opt/openssl/lib $LDFLAGS"
-    export CPPFLAGS="-I/opt/homebrew/opt/openssl/include $CPPFLAGS"
-    export CFLAGS="-I/opt/homebrew/opt/openssl/include $CFLAGS"
-    export PKG_CONFIG_PATH="/opt/homebrew/opt/openssl/lib/pkgconfig:$PKG_CONFIG_PATH"
-    export GRPC_PYTHON_BUILD_SYSTEM_OPENSSL=1
-    export GRPC_PYTHON_BUILD_SYSTEM_ZLIB=1
-    export ESPBAUD=115200
-    
-    # Source ESP-IDF environment
-    . #{esp_idf_path}/export.sh
-    
-    # Execute the command
-    #{command}
-  SCRIPT
-  
-  puts "Executing with ESP-IDF environment: #{command}"
-  success = system("bash", "-c", setup_script)
-  
-  unless success
-    abort "Error: ESP-IDF command failed with exit code #{$?.exitstatus}: #{command}"
-  end
-  
-  success
+def build
+  check_r2p2
+  place_gems
+  place_apps
+  in_idf "rake", "native:femtoruby:build"
 end
 
-# Helper method to check if commands are available in ESP-IDF environment
-def check_commands_in_esp_env
-  esp_idf_path = ENV['IDF_PATH'] || "#{ENV['HOME']}/esp/esp-idf"
-  
-  setup_script = <<~SCRIPT
-    export PATH="/opt/homebrew/opt/openssl/bin:$PATH"
-    export LDFLAGS="-L/opt/homebrew/opt/openssl/lib $LDFLAGS"
-    export CPPFLAGS="-I/opt/homebrew/opt/openssl/include $CPPFLAGS"
-    export CFLAGS="-I/opt/homebrew/opt/openssl/include $CFLAGS"
-    export PKG_CONFIG_PATH="/opt/homebrew/opt/openssl/lib/pkgconfig:$PKG_CONFIG_PATH"
-    export GRPC_PYTHON_BUILD_SYSTEM_OPENSSL=1
-    export GRPC_PYTHON_BUILD_SYSTEM_ZLIB=1
-    export ESPBAUD=115200
-    
-    # Source ESP-IDF environment
-    . #{esp_idf_path}/export.sh
-    
-    # Check commands
-    echo "=== Commands after ESP-IDF setup ==="
-    echo "python: $(which python || echo 'Not found')"
-    echo "python3: $(which python3 || echo 'Not found')"
-    echo "idf.py: $(which idf.py || echo 'Not found')"
-    echo "xtensa-esp32-elf-gcc: $(which xtensa-esp32-elf-gcc || echo 'Not found')"
-    
-    # Return success if all essential commands are found
-    if command -v python >/dev/null 2>&1 && command -v idf.py >/dev/null 2>&1 && command -v xtensa-esp32-elf-gcc >/dev/null 2>&1; then
-      echo "All essential commands available"
-      exit 0
-    else
-      echo "Some commands are missing"
-      exit 1
-    fi
-  SCRIPT
-  
-  system("bash", "-c", setup_script)
+# 前のbuildを捨てて、mrbcと板の種類の設定からやり直す
+def clean_build
+  check_r2p2
+  rm_rf ["#{R2P2}/build", "#{R2P2}/sdkconfig"] + Dir["#{PICORUBY}/build/*"]
+  sh BUILD_ENV.merge("MRUBY_CONFIG" => "mrbc"), "rake", chdir: PICORUBY
+  place_gems
+  in_idf "idf.py", "-D", "PICORB_VM=mrubyc", "set-target", TARGET
+  build
 end
 
-# Get app name from environment variable
-def get_app_name
-  ENV['APP']
-end
+task default: %w[build flash monitor]
 
-# Compile Ruby files and prepare app.mrb
-def compile_and_prepare_mrb(app_name = nil)
-  src_home = 'src_components/R2P2-ESP32/storage/home'
-  comp_home = 'components/R2P2-ESP32/storage/home'
-  picorbc = './components/R2P2-ESP32/components/picoruby-esp32/picoruby/bin/picorbc'
-
-  # Remove .rb and .mrb files from components/storage/home
-  if Dir.exist?(comp_home)
-    Dir.glob("#{comp_home}/*.{rb,mrb}").each do |f|
-      FileUtils.rm_f(f)
-      puts "Removed: #{f}"
-    end
-  end
-
-  # Remove .mrb files from src_components/storage/home (clean state for recompilation)
-  Dir.glob("#{src_home}/*.mrb").each do |f|
-    FileUtils.rm_f(f)
-    puts "Removed: #{f}"
-  end
-
-  # Skip compilation if picorbc not found (e.g., before init)
-  unless File.exist?(picorbc)
-    puts "Warning: picorbc not found at #{picorbc}, skipping compilation"
-    return
-  end
-
-  # Compile all .rb files in src_home
-  Dir.glob("#{src_home}/*.rb").each do |rb_file|
-    puts "Compiling: #{rb_file}"
-    unless system(picorbc, rb_file)
-      abort "Error: Failed to compile #{rb_file}"
-    end
-  end
-
-  # Create app.mrb from specified app_name
-  if app_name
-    src_mrb = "#{src_home}/#{app_name}.mrb"
-    app_mrb = "#{src_home}/app.mrb"
-    unless File.exist?(src_mrb)
-      abort "Error: #{src_mrb} not found. Check APP=#{app_name}"
-    end
-    FileUtils.cp(src_mrb, app_mrb)
-    puts "Created app.mrb from #{app_name}.mrb"
-  else
-    puts "Info: APP not specified, skipping app.mrb creation"
-  end
-end
-
-# DRY helper: compile, copy components, and build
-def build_project(app_name = nil, rake_cmd: 'rake build')
-  compile_and_prepare_mrb(app_name)
-  copy_source_components
-  Dir.chdir('components/R2P2-ESP32') do
-    execute_with_esp_env(rake_cmd)
-  end
-end
-
-# Helper method to copy source components contents
-def copy_source_components
-  source_dir = 'src_components'
-  target_dir = 'components'
-  
-  if Dir.exist?(source_dir)
-    begin
-      FileUtils.cp_r("#{source_dir}/.", target_dir)
-      puts "Copied src_components contents to #{target_dir}"
-      
-      # Remove only dot directories and vendor directories in components/R2P2-ESP32/storage/home
-      home_dir = File.join(target_dir, 'R2P2-ESP32', 'storage', 'home')
-      if Dir.exist?(home_dir)
-        Dir.foreach(home_dir) do |item|
-          next if item == '.' || item == '..'
-          
-          item_path = File.join(home_dir, item)
-          if File.directory?(item_path) && (item.start_with?('.') || item == 'vendor')
-            FileUtils.rm_rf(item_path)
-            puts "Removed directory: #{item_path}"
-          end
-        end
-      end
-    rescue => e
-      abort "Error: Failed to copy source components: #{e.message}"
-    end
-  else
-    puts "Warning: #{source_dir} directory not found"
-  end
-end
-
-desc "初期セットアップ：componentsディレクトリ作成、R2P2-ESP32クローン、ソースディレクトリ作成、ソースコピー、ビルド実行"
+desc "初期セットアップ：R2P2-ESP32の取得、flashのgemの導入、ビルド (APP=名前)"
 task :init do
-  puts "Starting ESP32 PicoRuby project init..."
-  setup_environment
-  
-  begin
-    # Create components directory
-    FileUtils.mkdir_p('components')
-    puts "Created components directory"
-    
-    # Create source components directory structure
-    src_home_dir = 'src_components/R2P2-ESP32/storage/home'
-    FileUtils.mkdir_p(src_home_dir)
-    puts "Created source components directory: #{src_home_dir}"
-    
-    # Clone R2P2-ESP32 repository
-    Dir.chdir('components') do
-      if Dir.exist?('R2P2-ESP32')
-        puts "R2P2-ESP32 already exists, skipping clone"
-      else
-        unless system('git clone --recursive https://github.com/picoruby/R2P2-ESP32.git')
-          abort "Error: Failed to clone R2P2-ESP32 repository"
-        end
-        puts "Cloned R2P2-ESP32 repository"
-      end
-    end
-
-    # Execute build commands in R2P2-ESP32 directory with ESP-IDF environment
-    Dir.chdir('components/R2P2-ESP32') do
-      execute_with_esp_env('idf.py fullclean')
-      execute_with_esp_env('rake setup_esp32s3')
-    end
-
-    # Compile, copy components, and build
-    build_project(get_app_name)
-  rescue => e
-    abort "Error during setup: #{e.message}"
-  end
-
-  puts "Setup completed successfully"
+  sh BUILD_ENV, "bundle", "install"
+  fetch_r2p2
+  clean_build
 end
 
-desc "更新：git変更クリーン、最新版プル、ソースコピー、リビルド実行"
+desc "更新：components/R2P2-ESP32を消して、Rakefileの版で初期セットアップ (APP=名前)"
 task :update do
-  puts "Updating ESP32 PicoRuby project..."
-  setup_environment
-  
-  begin
-    Dir.chdir('components/R2P2-ESP32') do
-      # Clean git changes and untracked files
-      unless system('git reset --hard HEAD')
-        abort "Error: Failed to reset git repository"
-      end
-      unless system('git clean -fd')
-        abort "Error: Failed to clean git repository"
-      end
-      puts "Cleaned git changes and untracked files"
-      
-      # Reset and clean all submodules recursively
-      unless system('git submodule foreach --recursive git reset --hard HEAD')
-        abort "Error: Failed to reset submodules"
-      end
-      unless system('git submodule foreach --recursive git clean -fd')
-        abort "Error: Failed to clean submodules"
-      end
-      puts "Cleaned all submodules recursively"
-      
-      # Pull latest changes with submodules
-      unless system('git pull --recurse-submodules')
-        abort "Error: Failed to pull latest changes"
-      end
-      
-      # Update submodules to latest
-      unless system('git submodule update --init --recursive --remote')
-        abort "Error: Failed to update submodules"
-      end
-      puts "Updated to latest with all submodules"
-    end
-
-    # Execute build commands with ESP-IDF environment
-    Dir.chdir('components/R2P2-ESP32') do
-      execute_with_esp_env('idf.py fullclean')
-      execute_with_esp_env('rake setup_esp32s3')
-    end
-
-    # Compile, copy components, and build
-    build_project(get_app_name)
-  rescue => e
-    abort "Error during update: #{e.message}"
-  end
-
-  puts "Update completed successfully"
+  rm_rf R2P2
+  Rake::Task["init"].invoke
 end
 
-desc "クリーンビルド：fullclean、setup_esp32s3、rake実行"
-task :cleanbuild do
-  puts "Performing clean build..."
-  setup_environment
+desc "クリーンビルド：前のビルドを消してビルド (APP=名前)"
+task(:cleanbuild) { clean_build }
 
-  begin
-    Dir.chdir('components/R2P2-ESP32') do
-      execute_with_esp_env('idf.py fullclean')
-      execute_with_esp_env('rake setup_esp32s3')
-    end
+desc "全体ビルド：cleanbuildと同じ"
+task buildall: :cleanbuild
 
-    # Compile, copy components, and build (default rake, not 'rake build')
-    build_project(get_app_name, rake_cmd: 'rake')
-  rescue => e
-    abort "Error during clean build: #{e.message}"
-  end
+desc "ビルド：変わった所だけビルド (APP=名前)"
+task(:build) { build }
 
-  puts "Clean build completed successfully"
-end
+desc "フラッシュ：ESP32に書き込み (PORT=シリアルポート)"
+task(:flash) { in_idf "bundle", "exec", "rake", "flash" }
 
-desc "全体ビルド：setup_esp32s3とrake buildの実行"
-task :buildall do
-  puts "Building all components..."
-  setup_environment
+desc "モニタ：ESP32のシリアル出力。終了はCtrl-] (PORT=シリアルポート)"
+task(:monitor) { in_idf "bundle", "exec", "rake", "monitor" }
 
-  begin
-    Dir.chdir('components/R2P2-ESP32') do
-      execute_with_esp_env('rake setup_esp32s3')
-    end
-
-    # Compile, copy components, and build
-    build_project(get_app_name)
-  rescue => e
-    abort "Error during build all: #{e.message}"
-  end
-
-  puts "Build all completed successfully"
-end
-
-desc "ビルド：rake buildのみ実行"
-task :build do
-  puts "Building project..."
-  setup_environment
-
-  begin
-    # Compile, copy components, and build
-    build_project(get_app_name)
-  rescue => e
-    abort "Error during build: #{e.message}"
-  end
-
-  puts "Build completed successfully"
-end
-
-desc "フラッシュ：ESP32にプログラム書き込み"
-task :flash do
-  puts "flash project..."
-  setup_environment
-  
-  begin
-    Dir.chdir('components/R2P2-ESP32') do
-      execute_with_esp_env('rake flash')
-    end
-  rescue => e
-    abort "Error during flash: #{e.message}"
-  end
-  
-  puts "flash completed successfully"
-end
-
-desc "モニタ：ESP32シリアル出力監視"
-task :monitor do
-  puts "monitor project..."
-  setup_environment
-  
-  begin
-    Dir.chdir('components/R2P2-ESP32') do
-      execute_with_esp_env('rake monitor')
-    end
-  rescue => e
-    abort "Error during monitor: #{e.message}"
-  end
-  
-  puts "monitor completed successfully"
-end
-
-desc "環境チェック：ESP-IDF環境とコマンドの確認"
+desc "環境チェック：ESP-IDFとcompilerの確認"
 task :check_env do
-  setup_environment
-  
-  puts "\n=== Basic Environment Check ==="
-  puts "IDF_PATH: #{ENV['IDF_PATH']}"
-  
-  esp_idf_exists = File.exist?(ENV['IDF_PATH'] || '')
-  puts "ESP-IDF exists: #{esp_idf_exists ? 'Yes' : 'No'}"
-  
-  unless esp_idf_exists
-    puts "Error: ESP-IDF not found. Please install ESP-IDF or update the path."
-    abort "ESP-IDF installation required"
-  end
-  
-  puts "\n=== Checking commands without ESP-IDF environment ==="
-  # Check basic commands first
-  ['python3', 'git', 'cmake'].each do |cmd|
-    available = system("which #{cmd}", out: File::NULL, err: File::NULL)
-    puts "#{cmd}: #{available ? 'Available' : 'Not found'}"
-  end
-  
-  puts "\n=== Checking ESP-IDF environment ==="
-  # Check commands with ESP-IDF environment loaded
-  if check_commands_in_esp_env
-    puts "=== Environment Check Passed ==="
-    puts "ESP-IDF environment is properly configured"
-  else
-    puts "\nError: ESP-IDF environment setup failed"
-    puts "Please check your ESP-IDF installation:"
-    puts "1. Ensure ESP-IDF is installed at #{ENV['IDF_PATH']}"
-    puts "2. Run: #{ENV['IDF_PATH']}/install.sh"
-    puts "3. Test manually: source #{ENV['IDF_PATH']}/export.sh"
-    abort "ESP-IDF environment configuration failed"
-  end
+  check_r2p2
+  in_idf "sh", "-c", <<~SHELL
+    for name in python cmake xtensa-#{TARGET}-elf-gcc idf.py; do
+      command -v "$name" || { echo "${name}が無い"; exit 1; }
+    done
+    idf.py --version
+    idf.py --version | grep -q "#{IDF_VERSION}" || { echo "R2P2-ESP32はESP-IDF #{IDF_VERSION}で確かめられている"; exit 1; }
+  SHELL
 end
 
-# Default task
-task :default => [:build, :flash, :monitor]
+desc "検査：全部のappのcompileと、部品の代わりを使ったappの動作。板もESP-IDFも不要"
+task(:test) { sh "pico", "test" }
+
+desc "Lint：CRubyで動くcodeをRuboCopで確認"
+task :lint do
+  sh "bundle", "exec", "rubocop", "Gemfile", "Rakefile", "build_config", "src_components/R2P2-ESP32/mrbgems/picoruby-ws2812/mrbgem.rake"
+end
